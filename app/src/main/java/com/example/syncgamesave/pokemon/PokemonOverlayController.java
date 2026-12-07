@@ -25,7 +25,9 @@ import android.widget.Toast;
 import com.example.syncgamesave.ui.Ui;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Floating ball, region selection layer, long-press menu and result card. The host (a foreground service
@@ -33,6 +35,9 @@ import java.util.List;
  */
 public class PokemonOverlayController {
     private static final String PREFS = "pokemon_tool";
+    /** Every region as "left,top,right,bottom" fractions, separated by ";". */
+    private static final String KEY_REGIONS = "regions";
+    /** Keys of the single region saved by earlier versions, still read so an existing region keeps working. */
     private static final String KEY_LEFT = "region_left";
     private static final String KEY_TOP = "region_top";
     private static final String KEY_RIGHT = "region_right";
@@ -65,8 +70,8 @@ public class PokemonOverlayController {
     private String shownName;
     /** Pokemon the browser last searched for automatically, so reopening does not repeat the search. */
     private String guideName;
-    /** Last selected region as fractions of the screen, valid only for the screen size it was selected on. */
-    private RectF savedRegion;
+    /** Last selected regions as fractions of the screen, valid only for the screen size they were selected on. */
+    private List<RectF> savedRegions = new ArrayList<>();
     private Point savedScreen;
     private View selection;
     private List<MatchCandidate> candidates = new ArrayList<>();
@@ -88,7 +93,7 @@ public class PokemonOverlayController {
         data = PokemonRepository.load(context);
         matcher = new PokemonMatcher(data, PokemonAliasStore.load(context, data));
         recognizer = new PokemonRecognizer(matcher);
-        loadRegion();
+        loadRegions();
         browserMode = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_BROWSER_MODE, false);
         createBall();
         started = true;
@@ -219,7 +224,7 @@ public class PokemonOverlayController {
 
     // ---- capture and selection ----
 
-    /** A tap reuses the saved region; the user only draws a region the first time or after choosing to change it. */
+    /** A tap reuses the saved regions; the user only draws regions the first time or after choosing to change them. */
     private void onBallClick() {
         if (busy || destroyed) return;
         removeMenu();
@@ -229,8 +234,8 @@ public class PokemonOverlayController {
             else showBrowser();
             return;
         }
-        boolean select = !hasSavedRegion();
-        if (select && savedRegion != null)
+        boolean select = !hasSavedRegions();
+        if (select && !savedRegions.isEmpty())
             Toast.makeText(context, "屏幕尺寸已变化，请重新圈选区域", Toast.LENGTH_SHORT).show();
         startCapture(select);
     }
@@ -248,7 +253,7 @@ public class PokemonOverlayController {
                 if (select) showSelection(frame);
                 else {
                     setBallVisible(true);
-                    recognizeRegion(frame, savedRegion);
+                    recognizeRegions(frame, savedRegions);
                 }
             }
 
@@ -271,21 +276,17 @@ public class PokemonOverlayController {
                 return super.dispatchKeyEvent(event);
             }
         };
-        root.addView(new RegionSelectView(context, frame, fractions -> finishSelection(frame, fractions)),
-                new FrameLayout.LayoutParams(-1, -1));
-        TextView cancel = new TextView(context);
-        cancel.setText("取消");
-        cancel.setTextColor(Color.WHITE);
-        cancel.setTextSize(16);
-        cancel.setPadding(dp(18), dp(10), dp(18), dp(10));
-        GradientDrawable background = new GradientDrawable();
-        background.setColor(0xCC202124);
-        background.setCornerRadius(dp(20));
-        cancel.setBackground(background);
-        cancel.setOnClickListener(view -> cancelSelection());
-        FrameLayout.LayoutParams cancelParams = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
-        cancelParams.setMargins(0, dp(32), dp(16), 0);
-        root.addView(cancel, cancelParams);
+        // Regions saved on another screen size no longer line up, so only reuse them when the size still matches.
+        RegionSelectView selector = new RegionSelectView(context, frame,
+                hasSavedRegions() ? savedRegions : new ArrayList<>());
+        root.addView(selector, new FrameLayout.LayoutParams(-1, -1));
+        LinearLayout actions = new LinearLayout(context);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.addView(actionButton("取消", false, this::cancelSelection));
+        actions.addView(actionButton("完成", true, () -> finishSelection(frame, selector.getRegions())));
+        FrameLayout.LayoutParams actionsParams = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
+        actionsParams.setMargins(0, dp(32), dp(16), 0);
+        root.addView(actions, actionsParams);
 
         Point size = ScreenCapture.realSize(windowManager);
         WindowManager.LayoutParams params = overlayParams(size.x, size.y,
@@ -305,6 +306,23 @@ public class PokemonOverlayController {
         root.requestFocus();
     }
 
+    private TextView actionButton(String text, boolean primary, Runnable action) {
+        TextView button = new TextView(context);
+        button.setText(text);
+        button.setTextColor(primary ? 0xFF202124 : Color.WHITE);
+        button.setTextSize(16);
+        button.setPadding(dp(18), dp(10), dp(18), dp(10));
+        GradientDrawable background = new GradientDrawable();
+        background.setColor(primary ? 0xFFFFD54F : 0xCC202124);
+        background.setCornerRadius(dp(20));
+        button.setBackground(background);
+        button.setOnClickListener(view -> action.run());
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, -2);
+        params.leftMargin = dp(8);
+        button.setLayoutParams(params);
+        return button;
+    }
+
     private void cancelSelection() {
         removeSelection();
         setBallVisible(true);
@@ -317,45 +335,70 @@ public class PokemonOverlayController {
         selection = null;
     }
 
-    private void finishSelection(Bitmap frame, RectF fractions) {
+    private void finishSelection(Bitmap frame, List<RectF> regions) {
+        if (regions.isEmpty()) {
+            Toast.makeText(context, "请至少圈选一个区域", Toast.LENGTH_SHORT).show();
+            return;
+        }
         removeSelection();
         setBallVisible(true);
-        saveRegion(fractions);
-        recognizeRegion(frame, fractions);
+        saveRegions(regions);
+        recognizeRegions(frame, regions);
     }
 
-    private void recognizeRegion(Bitmap frame, RectF fractions) {
+    private void recognizeRegions(Bitmap frame, List<RectF> regions) {
+        List<Bitmap> crops = new ArrayList<>();
+        for (RectF fractions : regions) crops.add(crop(frame, fractions));
+        matcher.setAliases(PokemonAliasStore.load(context, data));
+        showCard();
+        card.showLoading("识别中……");
+        recognizeNext(crops, 0, new LinkedHashSet<>(), 0, null);
+    }
+
+    private Bitmap crop(Bitmap frame, RectF fractions) {
         int left = clamp(Math.round(fractions.left * frame.getWidth()), 0, frame.getWidth() - 1);
         int top = clamp(Math.round(fractions.top * frame.getHeight()), 0, frame.getHeight() - 1);
         int right = clamp(Math.round(fractions.right * frame.getWidth()), left + 1, frame.getWidth());
         int bottom = clamp(Math.round(fractions.bottom * frame.getHeight()), top + 1, frame.getHeight());
-        Bitmap crop = Bitmap.createBitmap(frame, left, top, right - left, bottom - top);
-        matcher.setAliases(PokemonAliasStore.load(context, data));
-        showCard();
-        card.showLoading("识别中……");
-        recognizer.recognize(crop, PokemonSettings.retries(context), new PokemonRecognizer.Callback() {
+        return Bitmap.createBitmap(frame, left, top, right - left, bottom - top);
+    }
+
+    /**
+     * Reads every region one after another and matches the text of all of them together, so a name split over
+     * several regions is still found. A region that fails to be read does not abort the others.
+     */
+    private void recognizeNext(List<Bitmap> crops, int index, Set<String> lines, int attempts, String failure) {
+        if (destroyed) return;
+        if (index >= crops.size()) {
+            busy = false;
+            List<String> all = new ArrayList<>(lines);
+            if (all.isEmpty() && failure != null) {
+                showCard();
+                card.showManualSearch("识别失败", failure + "\n可以直接输入名字搜索。", "");
+            } else showRecognized(all, matcher.match(all), attempts);
+            return;
+        }
+        recognizer.recognize(crops.get(index), PokemonSettings.retries(context), new PokemonRecognizer.Callback() {
             @Override public void onAttempt(int attempt, int total) {
                 if (destroyed || card == null) return;
-                card.showLoading(attempt == 1 ? "识别中……" : "识别中……（第 " + attempt + "/" + total + " 次尝试）");
+                String where = crops.size() > 1 ? "（区域 " + (index + 1) + "/" + crops.size() + "）" : "";
+                String again = attempt == 1 ? "" : "（第 " + attempt + "/" + total + " 次尝试）";
+                card.showLoading("识别中……" + where + again);
             }
 
-            @Override public void onResult(List<String> lines, List<MatchCandidate> found, int attempts) {
-                if (destroyed) return;
-                busy = false;
-                showRecognized(lines, found, attempts);
+            @Override public void onResult(List<String> found, List<MatchCandidate> candidates, int used) {
+                lines.addAll(found);
+                recognizeNext(crops, index + 1, lines, attempts + used, failure);
             }
 
             @Override public void onError(Exception error) {
-                if (destroyed) return;
-                busy = false;
-                showCard();
-                card.showManualSearch("识别失败", (error.getMessage() == null ? "文字识别出错" : error.getMessage())
-                        + "\n可以直接输入名字搜索。", "");
+                String message = error.getMessage() == null ? "文字识别出错" : error.getMessage();
+                recognizeNext(crops, index + 1, lines, attempts, failure == null ? message : failure);
             }
         });
     }
 
-    // ---- long-press menu and saved region ----
+    // ---- long-press menu and saved regions ----
 
     private void showMenu() {
         if (busy || menu != null || ball == null) return;
@@ -416,31 +459,55 @@ public class PokemonOverlayController {
         menu = null;
     }
 
-    private boolean hasSavedRegion() {
-        return savedRegion != null && savedScreen != null
+    private boolean hasSavedRegions() {
+        return !savedRegions.isEmpty() && savedScreen != null
                 && savedScreen.equals(ScreenCapture.realSize(windowManager));
     }
 
-    private void saveRegion(RectF fractions) {
-        savedRegion = new RectF(fractions);
+    private void saveRegions(List<RectF> regions) {
+        savedRegions = new ArrayList<>();
+        StringBuilder encoded = new StringBuilder();
+        for (RectF region : regions) {
+            savedRegions.add(new RectF(region));
+            if (encoded.length() > 0) encoded.append(';');
+            encoded.append(region.left).append(',').append(region.top).append(',')
+                    .append(region.right).append(',').append(region.bottom);
+        }
         savedScreen = ScreenCapture.realSize(windowManager);
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                .putFloat(KEY_LEFT, fractions.left).putFloat(KEY_TOP, fractions.top)
-                .putFloat(KEY_RIGHT, fractions.right).putFloat(KEY_BOTTOM, fractions.bottom)
+                .putString(KEY_REGIONS, encoded.toString())
                 .putInt(KEY_SCREEN_W, savedScreen.x).putInt(KEY_SCREEN_H, savedScreen.y)
                 .apply();
     }
 
-    private void loadRegion() {
+    private void loadRegions() {
         SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         if (!prefs.contains(KEY_SCREEN_W)) return;
-        RectF region = new RectF(prefs.getFloat(KEY_LEFT, 0), prefs.getFloat(KEY_TOP, 0),
-                prefs.getFloat(KEY_RIGHT, 0), prefs.getFloat(KEY_BOTTOM, 0));
-        boolean valid = region.left >= 0 && region.top >= 0 && region.right <= 1 && region.bottom <= 1
-                && region.left < region.right && region.top < region.bottom;
-        if (!valid) return;
-        savedRegion = region;
+        String encoded = prefs.getString(KEY_REGIONS, null);
+        List<RectF> regions = new ArrayList<>();
+        if (encoded == null) {
+            // Upgrade from the single region saved by earlier versions.
+            RectF legacy = new RectF(prefs.getFloat(KEY_LEFT, 0), prefs.getFloat(KEY_TOP, 0),
+                    prefs.getFloat(KEY_RIGHT, 0), prefs.getFloat(KEY_BOTTOM, 0));
+            if (isValidRegion(legacy)) regions.add(legacy);
+        } else {
+            for (String part : encoded.split(";")) {
+                String[] values = part.split(",");
+                if (values.length != 4) continue;
+                try {
+                    RectF region = new RectF(Float.parseFloat(values[0]), Float.parseFloat(values[1]),
+                            Float.parseFloat(values[2]), Float.parseFloat(values[3]));
+                    if (isValidRegion(region)) regions.add(region);
+                } catch (NumberFormatException ignored) { }
+            }
+        }
+        savedRegions = regions;
         savedScreen = new Point(prefs.getInt(KEY_SCREEN_W, 0), prefs.getInt(KEY_SCREEN_H, 0));
+    }
+
+    private static boolean isValidRegion(RectF region) {
+        return region.left >= 0 && region.top >= 0 && region.right <= 1 && region.bottom <= 1
+                && region.left < region.right && region.top < region.bottom;
     }
 
     // ---- result card ----
