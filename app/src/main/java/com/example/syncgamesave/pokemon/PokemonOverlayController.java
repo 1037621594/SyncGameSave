@@ -25,9 +25,7 @@ import android.widget.Toast;
 import com.example.syncgamesave.ui.Ui;
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Set;
 
 /**
  * Floating ball, region selection layer, long-press menu and result card. The host (a foreground service
@@ -75,6 +73,8 @@ public class PokemonOverlayController {
     private Point savedScreen;
     private View selection;
     private List<MatchCandidate> candidates = new ArrayList<>();
+    /** Where each candidate came from, e.g. "区域2"; an empty list leaves the candidates unlabelled. */
+    private List<String> candidateOrigins = new ArrayList<>();
     private boolean busy;
     private boolean started;
     private boolean destroyed;
@@ -352,7 +352,7 @@ public class PokemonOverlayController {
         matcher.setAliases(PokemonAliasStore.load(context, data));
         showCard();
         card.showLoading("识别中……");
-        recognizeNext(crops, 0, new LinkedHashSet<>(), 0, null);
+        recognizeNext(crops, 0, new ArrayList<>(), 0, null);
     }
 
     private Bitmap crop(Bitmap frame, RectF fractions) {
@@ -364,18 +364,14 @@ public class PokemonOverlayController {
     }
 
     /**
-     * Reads every region one after another and matches the text of all of them together, so a name split over
-     * several regions is still found. A region that fails to be read does not abort the others.
+     * Reads every region on its own, so each region keeps its own result and all of them reach the card.
+     * A region that fails to be read does not abort the others.
      */
-    private void recognizeNext(List<Bitmap> crops, int index, Set<String> lines, int attempts, String failure) {
+    private void recognizeNext(List<Bitmap> crops, int index, List<RegionResult> results, int attempts, String failure) {
         if (destroyed) return;
         if (index >= crops.size()) {
             busy = false;
-            List<String> all = new ArrayList<>(lines);
-            if (all.isEmpty() && failure != null) {
-                showCard();
-                card.showManualSearch("识别失败", failure + "\n可以直接输入名字搜索。", "");
-            } else showRecognized(all, matcher.match(all), attempts);
+            showRecognized(results, attempts, failure);
             return;
         }
         recognizer.recognize(crops.get(index), PokemonSettings.retries(context), new PokemonRecognizer.Callback() {
@@ -386,16 +382,28 @@ public class PokemonOverlayController {
                 card.showLoading("识别中……" + where + again);
             }
 
-            @Override public void onResult(List<String> found, List<MatchCandidate> candidates, int used) {
-                lines.addAll(found);
-                recognizeNext(crops, index + 1, lines, attempts + used, failure);
+            @Override public void onResult(List<String> lines, List<MatchCandidate> found, int used) {
+                results.add(new RegionResult(lines, found));
+                recognizeNext(crops, index + 1, results, attempts + used, failure);
             }
 
             @Override public void onError(Exception error) {
                 String message = error.getMessage() == null ? "文字识别出错" : error.getMessage();
-                recognizeNext(crops, index + 1, lines, attempts, failure == null ? message : failure);
+                results.add(new RegionResult(new ArrayList<>(), new ArrayList<>()));
+                recognizeNext(crops, index + 1, results, attempts, failure == null ? message : failure);
             }
         });
+    }
+
+    /** What one region produced, kept apart so no region's result is lost when the others are read. */
+    private static class RegionResult {
+        private final List<String> lines;
+        private final List<MatchCandidate> candidates;
+
+        RegionResult(List<String> lines, List<MatchCandidate> candidates) {
+            this.lines = lines;
+            this.candidates = candidates;
+        }
     }
 
     // ---- long-press menu and saved regions ----
@@ -512,28 +520,68 @@ public class PokemonOverlayController {
 
     // ---- result card ----
 
-    private void showRecognized(List<String> lines, List<MatchCandidate> found, int attempts) {
+    /** Shows the result of every region: all candidates end up on the card, each labelled with its region. */
+    private void showRecognized(List<RegionResult> results, int attempts, String failure) {
         showCard();
-        candidates = found;
-        if (candidates.isEmpty()) {
+        candidates = new ArrayList<>();
+        candidateOrigins = new ArrayList<>();
+        boolean anyText = false;
+        StringBuilder texts = new StringBuilder();
+        for (int i = 0; i < results.size(); i++) {
+            RegionResult result = results.get(i);
+            String origin = results.size() > 1 ? "区域" + (i + 1) : null;
+            for (MatchCandidate candidate : result.candidates) {
+                int at = indexOfCandidate(candidate.getPokemon().getId());
+                if (at < 0) {
+                    candidates.add(candidate);
+                    candidateOrigins.add(origin);
+                } else if (isBetter(candidate, candidates.get(at))) {
+                    // The same Pokemon read in several regions is shown once, under the region that matched best.
+                    candidates.set(at, candidate);
+                    candidateOrigins.set(at, origin);
+                }
+            }
             // Show only Chinese text, the same way names are matched, so symbols and HP do not clutter the message.
             List<String> seen = new ArrayList<>();
-            for (String line : lines) {
+            for (String line : result.lines) {
                 String cleaned = PokemonMatcher.normalize(line);
                 if (!cleaned.isEmpty()) seen.add(cleaned);
             }
-            String tried = attempts > 1 ? "（已尝试 " + attempts + " 次）" : "";
-            String message = seen.isEmpty() ? "区域内没有识别到汉字。可以直接输入名字搜索，或重新圈选。" + tried
-                    : "识别到的文字：" + String.join(" / ", seen) + "\n名字库中没有匹配项。可以直接输入名字搜索，或重新圈选。" + tried;
-            card.showManualSearch("未识别到宝可梦", message, "");
-        } else showCandidate(0);
+            if (seen.isEmpty()) continue;
+            anyText = true;
+            if (texts.length() > 0) texts.append('\n');
+            texts.append(origin == null ? "识别到的文字：" : origin + "：").append(String.join(" / ", seen));
+        }
+        if (!candidates.isEmpty()) {
+            showCandidate(0);
+            return;
+        }
+        if (!anyText && failure != null) {
+            card.showManualSearch("识别失败", failure + "\n可以直接输入名字搜索。", "");
+            return;
+        }
+        String tried = attempts > 1 ? "（已尝试 " + attempts + " 次）" : "";
+        String message = anyText
+                ? texts + "\n名字库中没有匹配项。可以直接输入名字搜索，或重新圈选。" + tried
+                : "区域内没有识别到汉字。可以直接输入名字搜索，或重新圈选。" + tried;
+        card.showManualSearch("未识别到宝可梦", message, "");
+    }
+
+    private int indexOfCandidate(int pokemonId) {
+        for (int i = 0; i < candidates.size(); i++)
+            if (candidates.get(i).getPokemon().getId() == pokemonId) return i;
+        return -1;
+    }
+
+    private static boolean isBetter(MatchCandidate candidate, MatchCandidate current) {
+        return candidate.getScore() > current.getScore() || (candidate.isExact() && !current.isExact());
     }
 
     private void showCandidate(int index) {
         if (card == null || index < 0 || index >= candidates.size()) return;
         shownName = candidates.get(index).getPokemon().getName();
         MatchupReport report = TypeMatchups.analyze(data, candidates.get(index).getPokemon());
-        card.showReport(candidates, index, report);
+        card.showReport(candidates, index, report, candidateOrigins);
     }
 
     private void showCard() {
@@ -573,6 +621,8 @@ public class PokemonOverlayController {
         }
         matcher.setAliases(PokemonAliasStore.load(context, data));
         candidates = matcher.search(query.trim());
+        // Typed results do not come from a region, so they are shown without a region label.
+        candidateOrigins = new ArrayList<>();
         if (candidates.isEmpty()) {
             card.showManualSearch("未找到宝可梦", "没有找到匹配项，请检查名称后重试。", query.trim());
         } else showCandidate(0);

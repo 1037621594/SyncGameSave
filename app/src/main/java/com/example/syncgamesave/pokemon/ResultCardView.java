@@ -140,13 +140,21 @@ public class ResultCardView extends LinearLayout {
     }
 
     public void showReport(List<MatchCandidate> candidates, int selected, MatchupReport report) {
+        showReport(candidates, selected, report, null);
+    }
+
+    /**
+     * Same as {@link #showReport(List, int, MatchupReport)}, plus {@code origins} which labels every candidate
+     * with where it was read from, so results coming from different regions can be told apart.
+     */
+    public void showReport(List<MatchCandidate> candidates, int selected, MatchupReport report, List<String> origins) {
         listener.onSearchModeChanged(false);
         MatchCandidate current = candidates.get(selected);
         PokemonEntry pokemon = report.getPokemon();
         title.setText(String.format(Locale.ROOT, "#%03d %s", pokemon.getId(), pokemon.getName())
                 + (current.isExact() ? "" : "（模糊匹配）"));
         content.removeAllViews();
-        if (candidates.size() > 1) addCandidates(candidates, selected);
+        if (candidates.size() > 1) addCandidates(candidates, selected, origins);
         addTypesAndStats(report);
         addRow("本系招式克制", report.getStrongAgainst(), report, "");
         addRow("受到 ×4 伤害", report.getWeak4(), report, "×4");
@@ -156,14 +164,16 @@ public class ResultCardView extends LinearLayout {
         addRow("免疫（×0）", report.getImmune(), report, "");
     }
 
-    private void addCandidates(List<MatchCandidate> candidates, int selected) {
+    private void addCandidates(List<MatchCandidate> candidates, int selected, List<String> origins) {
         content.addView(sectionLabel("可能是（点击切换）"));
         HorizontalScrollView scroll = new HorizontalScrollView(getContext());
         scroll.setHorizontalScrollBarEnabled(false);
         LinearLayout row = new LinearLayout(getContext());
         for (int i = 0; i < candidates.size(); i++) {
             int index = i;
-            TextView chip = chip(candidates.get(i).getPokemon().getName(), i == selected ? 0xFF3F7CE0 : 0xFF4A4D52);
+            String origin = origins != null && i < origins.size() ? origins.get(i) : null;
+            String name = candidates.get(i).getPokemon().getName() + (origin == null ? "" : "（" + origin + "）");
+            TextView chip = chip(name, i == selected ? 0xFF3F7CE0 : 0xFF4A4D52);
             chip.setOnClickListener(view -> listener.onSelect(index));
             LayoutParams params = new LayoutParams(-2, -2);
             params.setMargins(0, dp(3), dp(6), dp(3));
