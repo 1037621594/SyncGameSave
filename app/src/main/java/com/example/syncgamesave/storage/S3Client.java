@@ -149,7 +149,7 @@ public class S3Client implements ObjectStorage {
                         : code == 401 || code == 403 ? "，请检查凭证、权限、Region 与设备时间"
                         : code == 412 ? "，远端版本已变化，请重试" : "";
                 if (!region.isEmpty() && region.matches("[a-zA-Z0-9_-]{1,64}")) hint += "，服务端 Region: " + region;
-                throw new IOException("S3 请求失败（HTTP " + code + hint + "）");
+                throw new StatusException(code, "S3 请求失败（HTTP " + code + hint + "）");
             }
             return response;
         } catch (IOException e) {
@@ -327,6 +327,12 @@ public class S3Client implements ObjectStorage {
         return 0;
     }
 
+    /** Keeps the HTTP status so callers can tell a missing object from a transport or permission failure. */
+    private static final class StatusException extends IOException {
+        private final int code;
+        StatusException(int code, String message) { super(message); this.code = code; }
+    }
+
     public RemoteFile stat(String key) throws Exception {
         try (Response response = execute(signed(new Request.Builder().url(url(key)).head().build(), EMPTY_SHA256))) {
             RemoteFile file = new RemoteFile();
@@ -341,6 +347,11 @@ public class S3Client implements ObjectStorage {
             if (sha256.matches("[0-9a-f]{64}")) file.setContentHash(sha256);
             return file;
         }
+    }
+
+    @Override public RemoteFile statOrNull(String key) throws Exception {
+        try { return stat(key); }
+        catch (StatusException e) { if (e.code == 404) return null; throw e; }
     }
 
     public RemoteFile upload(String key, long sourceModified, FileDigest file) throws Exception {

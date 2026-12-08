@@ -10,6 +10,8 @@ import java.util.List;
 public interface ObjectStorage extends Closeable {
     List<RemoteFile> list(String prefix) throws Exception;
     RemoteFile stat(String key) throws Exception;
+    /** Returns null when the object does not exist, so callers can tell "absent" from "unreachable". */
+    RemoteFile statOrNull(String key) throws Exception;
     RemoteFile upload(String key, long sourceModified, FileDigest file) throws Exception;
     FileDigest download(RemoteFile remote, File destination) throws Exception;
 }

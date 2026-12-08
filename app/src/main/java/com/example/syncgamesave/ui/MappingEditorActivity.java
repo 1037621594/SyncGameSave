@@ -84,7 +84,7 @@ public class MappingEditorActivity extends AppCompatActivity {
         recursive.setText("包含所有子目录，并保留相对目录结构");
         recursive.setChecked(draft.isRecursive());
         body.addView(recursive);
-        Ui.text(body, "保存后会立即上传未同步文件，并覆盖远端同名对象。不会删除本地或云端文件。", 14);
+        Ui.text(body, "保存后会立即上传比云端更新的文件并覆盖远端同名对象，云端更新的文件会跳过。不会删除本地或云端文件。", 14);
         Ui.button(body, "保存并上传", this::save);
     }
 

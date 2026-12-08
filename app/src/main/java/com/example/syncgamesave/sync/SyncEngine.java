@@ -20,8 +20,11 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ExecutionException;
@@ -81,21 +84,42 @@ public class SyncEngine {
                     continue;
                 }
                 FileState previous = repository.file(mapping.getId(), path);
-                // A per-file success baseline handles partial retries and the watermark boundary.
-                // Changed/new files are uploaded even if their timestamps were moved backwards.
-
-                if (unchangedMetadata(local, previous) && !"download".equals(previous.getDirection())) {
-                    result.setUnchanged(result.getUnchanged() + 1);
-                    continue;
+                String key = mapping.getRemotePrefix() + path;
+                // The cloud timestamp alone decides: an older cloud object is replaced, a newer one is kept.
+                RemoteFile current = remoteVersion(manifest, path, key);
+                boolean untouched = syncedCopy(local, previous);
+                long localTime = untouched ? previous.getSourceModified() : local.getModified();
+                // The manifest can lag behind a deletion or another device's upload; confirm before refusing.
+                if (current != null && localTime > 0 && current.getSourceModified() > localTime) {
+                    RemoteFile verified = remote.statOrNull(key);
+                    if (verified == null) current = null;
+                    else if (verified.getSourceModified() > 0) current = verified;
                 }
-                snapshot = files.snapshot(local, token);
+                if (current != null && current.getSourceModified() > 0 && localTime > 0) {
+                    if (current.getSourceModified() > localTime) {
+                        result.setSkipped(result.getSkipped() + 1);
+                        result.addMessage(path + "：远端文件更新（本地 " + time(localTime) + "，远端 "
+                                + time(current.getSourceModified()) + "），未上传");
+                        continue;
+                    }
+                    if (current.getSourceModified() == localTime) {
+                        // Same timestamp: an untouched file under an unchanged ETag is known to match.
+                        if (untouched && previous.getRemoteHash() != null
+                                && previous.getRemoteHash().equals(current.getHash())) {
+                            result.setUnchanged(result.getUnchanged() + 1);
+                            continue;
+                        }
+                        snapshot = files.snapshot(local, token);
+                        if (!TreeFiles.same(local, files.find(mapping, path))) throw new IOException("读取期间文件发生变化，请重试");
+                        if (current.getContentHash() != null && current.getContentHash().equals(snapshot.getSha256())) {
+                            result.setUnchanged(result.getUnchanged() + 1);
+                            continue;
+                        }
+                    }
+                }
+                if (snapshot == null) snapshot = files.snapshot(local, token);
                 if (!TreeFiles.same(local, files.find(mapping, path))) throw new IOException("读取期间文件发生变化，请重试");
-                if (previous != null && !previous.isFailed() && "download".equals(previous.getDirection())
-                        && snapshot.getSha256().equals(previous.getContentHash())) {
-                    result.setUnchanged(result.getUnchanged() + 1);
-                    continue;
-                }
-                RemoteFile uploaded = remote.upload(mapping.getRemotePrefix() + path, local.getModified(), snapshot);
+                RemoteFile uploaded = remote.upload(key, localTime, snapshot);
                 LocalFile after = files.find(mapping, path);
                 if (!TreeFiles.same(local, after)) throw new IOException("上传期间文件发生变化，已保留为待重试");
                 FileDigest check = files.snapshot(after, token);
@@ -270,9 +294,34 @@ public class SyncEngine {
         } finally { temporary.delete(); }
     }
 
-    private boolean unchangedMetadata(LocalFile local, FileState state) {
-        return state != null && !state.isFailed() && local.getModified() > 0 && local.getSize() >= 0
-                && local.getModified() == state.getLocalModified() && local.getSize() == state.getLocalSize();
+    /** The cloud object's recorded source time; null means the object does not exist yet. */
+    private RemoteFile remoteVersion(RemoteManifest manifest, String path, String key) throws Exception {
+        RemoteManifestEntry known = manifest.getFiles().get(path);
+        if (known != null && known.getSourceModified() > 0) {
+            RemoteFile version = new RemoteFile();
+            version.setKey(key);
+            version.setHash(known.getEtag());
+            version.setSize(known.getSize());
+            version.setSourceModified(known.getSourceModified());
+            version.setContentHash(known.getSha256());
+            return version;
+        }
+        // Older manifests and objects uploaded by other tools carry no time; ask the object itself.
+        return remote.statOrNull(key);
+    }
+
+    /**
+     * Writing a download resets the local timestamp to the transfer moment, so a file that is still
+     * byte-identical to the last synchronized version compares against the recorded cloud time
+     * instead of looking newer than everything on the cloud.
+     */
+    private boolean syncedCopy(LocalFile local, FileState previous) {
+        return previous != null && !previous.isFailed() && previous.getSourceModified() > 0
+                && previous.getLocalModified() == local.getModified() && previous.getLocalSize() == local.getSize();
+    }
+
+    private static String time(long value) {
+        return value <= 0 ? "未知" : new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT).format(new Date(value));
     }
 
     private boolean unchangedRemote(PathMapping mapping, String path, RemoteFile listed, FileState state) throws IOException {
