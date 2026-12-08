@@ -8,6 +8,7 @@ import lombok.NoArgsConstructor;
 @Data
 @NoArgsConstructor
 public class SyncResult {
+    public static final int MAX_MESSAGES = 1000;
     private String direction;
     private int success;
     private int unchanged;
@@ -16,6 +17,8 @@ public class SyncResult {
     private int deferred;
     private boolean cancelled;
     private final List<String> messages = new ArrayList<>();
+    /** Messages dropped after MAX_MESSAGES; the detail dialog reports how many were left out. */
+    private int omitted;
 
     public String summary() {
         return (cancelled ? "已取消；" : "") + "成功 " + success + "，未变化 " + unchanged
@@ -23,6 +26,7 @@ public class SyncResult {
     }
 
     public void addMessage(String message) {
-        if (messages.size() < 100) messages.add(message);
+        if (messages.size() < MAX_MESSAGES) messages.add(message);
+        else omitted++;
     }
 }

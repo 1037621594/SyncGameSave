@@ -1,6 +1,7 @@
 package com.example.syncgamesave.sync;
 
 import com.example.syncgamesave.data.SyncRepository;
+import com.example.syncgamesave.model.FileComparison;
 import com.example.syncgamesave.model.FileDigest;
 import com.example.syncgamesave.model.FileState;
 import com.example.syncgamesave.model.LocalFile;
@@ -23,10 +24,13 @@ import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -36,6 +40,8 @@ import java.util.concurrent.TimeoutException;
 
 public class SyncEngine {
     public static final String MANIFEST_PATH = "._syncgamesave/manifest.json";
+    /** FileComparison status for a cloud copy newer than the local file; the list screen acts on it. */
+    public static final String STATUS_REMOTE_NEWER = "云端较新";
     private static final int COMPARISON_THREADS = 4;
     private final Gson gson = new Gson();
     public interface Progress { void update(String message, int done, int total); }
@@ -98,8 +104,8 @@ public class SyncEngine {
                 if (current != null && current.getSourceModified() > 0 && localTime > 0) {
                     if (current.getSourceModified() > localTime) {
                         result.setSkipped(result.getSkipped() + 1);
-                        result.addMessage(path + "：远端文件更新（本地 " + time(localTime) + "，远端 "
-                                + time(current.getSourceModified()) + "），未上传");
+                        result.addMessage(path + "：跳过上传，本地 " + time(localTime) + "，远端 "
+                                + time(current.getSourceModified()) + "，远端文件更新");
                         continue;
                     }
                     if (current.getSourceModified() == localTime) {
@@ -175,6 +181,134 @@ public class SyncEngine {
         result.setCancelled(token.isCancelled());
         if (result.getSuccess() + result.getUnchanged() + result.getSkipped() + result.getFailed() == 0)
             result.addMessage("远端没有符合当前配置的文件");
+        return result;
+    }
+
+    /** Lists every mapped path with local and cloud state for the per-file list screen. */
+    public List<FileComparison> compare(PathMapping mapping) throws Exception {
+        files.root(mapping);
+        RemoteManifest manifest = loadManifest(mapping, true);
+        List<LocalFile> locals = files.scan(mapping, token);
+        Map<String, LocalFile> localByPath = new LinkedHashMap<>();
+        for (LocalFile local : locals) localByPath.put(local.getRelativePath(), local);
+        Set<String> paths = new TreeSet<>(localByPath.keySet());
+        for (String path : manifest.getFiles().keySet())
+            if (!MANIFEST_PATH.equals(path) && PathRules.matches(mapping, path)) paths.add(path);
+        List<FileComparison> rows = new ArrayList<>();
+        int index = 0;
+        for (String path : paths) {
+            token.check();
+            progress.update("正在核对：" + path, index, paths.size());
+            rows.add(compareOne(mapping, manifest, path, localByPath.get(path)));
+            index++;
+        }
+        progress.update("核对完成", paths.size(), paths.size());
+        return rows;
+    }
+
+    private FileComparison compareOne(PathMapping mapping, RemoteManifest manifest, String path, LocalFile local) {
+        FileComparison row = new FileComparison();
+        row.setPath(path);
+        try {
+            if (local != null) {
+                row.setLocalExists(true);
+                row.setLocalModified(local.getModified());
+                row.setLocalSize(local.getSize());
+                FileDigest digest = files.snapshot(local, token);
+                try { row.setLocalSha256(digest.getSha256()); }
+                finally { digest.getFile().delete(); }
+            }
+            RemoteFile cloud = remoteVersion(manifest, path, mapping.getRemotePrefix() + path);
+            if (cloud != null) {
+                row.setRemoteExists(true);
+                row.setRemoteModified(cloud.getSourceModified());
+                row.setRemoteSize(cloud.getSize());
+                row.setRemoteSha256(cloud.getContentHash());
+            }
+            row.setIdentical(row.isLocalExists() && row.isRemoteExists() && row.getLocalSha256() != null
+                    && row.getLocalSha256().equals(row.getRemoteSha256()));
+            row.setStatus(describe(row));
+        } catch (Exception e) {
+            row.setStatus("读取失败");
+            row.setError(message(e));
+        }
+        return row;
+    }
+
+    private static String describe(FileComparison row) {
+        if (!row.isLocalExists()) return "仅云端";
+        if (!row.isRemoteExists()) return "仅本地";
+        if (row.isIdentical()) return "内容一致";
+        if (row.getRemoteSha256() == null) return "云端缺少校验值，无法确认是否一致";
+        if (row.getLocalModified() <= 0 || row.getRemoteModified() <= 0) return "时间未知，内容不同";
+        if (row.getLocalModified() > row.getRemoteModified()) return "本地较新";
+        if (row.getLocalModified() < row.getRemoteModified()) return STATUS_REMOTE_NEWER;
+        return "时间相同，内容不同";
+    }
+
+    /** Uploads one file on explicit request, replacing the cloud object regardless of timestamps. */
+    public SyncResult uploadFile(PathMapping mapping, String path) throws Exception {
+        SyncResult result = new SyncResult();
+        result.setDirection("upload");
+        files.root(mapping);
+        PathRules.validateRelative(path);
+        if (!PathRules.matches(mapping, path)) throw new IOException("文件不在当前映射范围内：" + path);
+        if (MANIFEST_PATH.equals(path)) throw new IOException("本地路径与远端同步清单保留路径冲突");
+        RemoteManifest manifest = loadManifest(mapping, true);
+        LocalFile local = files.find(mapping, path);
+        if (local == null) throw new IOException("本地文件不存在：" + path);
+        progress.update("正在上传：" + path, 0, 1);
+        FileDigest snapshot = files.snapshot(local, token);
+        try {
+            if (!TreeFiles.same(local, files.find(mapping, path))) throw new IOException("读取期间文件发生变化，请重试");
+            RemoteFile uploaded = remote.upload(mapping.getRemotePrefix() + path, local.getModified(), snapshot);
+            LocalFile after = files.find(mapping, path);
+            if (!TreeFiles.same(local, after)) throw new IOException("上传期间文件发生变化，已保留为待重试");
+            FileDigest check = files.snapshot(after, token);
+            try {
+                if (!snapshot.getSha256().equals(check.getSha256()) || !TreeFiles.same(after, files.find(mapping, path)))
+                    throw new IOException("上传期间内容发生变化，已保留为待重试");
+            } finally { check.getFile().delete(); }
+            manifest.getFiles().put(path, entry(uploaded));
+            saveManifest(mapping, manifest);
+            saveState(mapping, local, uploaded, snapshot.getSha256(), "upload");
+            result.setSuccess(result.getSuccess() + 1);
+        } catch (Exception e) {
+            if (token.isCancelled()) result.setCancelled(true);
+            else fail(mapping, path, result, e);
+        } finally { snapshot.getFile().delete(); }
+        return result;
+    }
+
+    /** Downloads one file on explicit request; the confirmer still guards overwriting a local file. */
+    public SyncResult downloadFile(PathMapping mapping, String path) throws Exception {
+        SyncResult result = new SyncResult();
+        result.setDirection("download");
+        files.root(mapping);
+        PathRules.validateRelative(path);
+        if (!PathRules.matches(mapping, path)) throw new IOException("文件不在当前映射范围内：" + path);
+        RemoteManifest manifest = loadManifest(mapping, true);
+        String key = mapping.getRemotePrefix() + path;
+        RemoteManifestEntry known = manifest.getFiles().get(path);
+        RemoteFile listed;
+        if (known != null && known.getEtag() != null && !known.getEtag().isEmpty() && known.getSize() >= 0) {
+            listed = new RemoteFile();
+            listed.setKey(key);
+            listed.setHash(known.getEtag());
+            listed.setSize(known.getSize());
+            listed.setSourceModified(known.getSourceModified());
+            listed.setContentHash(known.getSha256());
+        } else {
+            listed = remote.statOrNull(key);
+            if (listed == null) throw new IOException("云端文件不存在：" + path);
+        }
+        progress.update("正在下载：" + path, 0, 1);
+        try {
+            downloadOne(mapping, path, key, listed, repository.file(mapping.getId(), path), result);
+        } catch (Exception e) {
+            if (token.isCancelled()) result.setCancelled(true);
+            else fail(mapping, path, result, e);
+        }
         return result;
     }
 
@@ -269,7 +403,8 @@ public class SyncEngine {
                         progress.update("等待覆盖确认：" + path, 0, 0);
                         if (!confirmer.confirm(path, localTime, remoteTime, reason, token)) {
                             result.setSkipped(result.getSkipped() + 1);
-                            result.addMessage(path + "：用户跳过覆盖");
+                            result.addMessage(path + "：跳过覆盖，本地 " + time(localTime) + "，远端 "
+                                    + time(remoteTime) + "，用户选择跳过");
                             return;
                         }
                     }

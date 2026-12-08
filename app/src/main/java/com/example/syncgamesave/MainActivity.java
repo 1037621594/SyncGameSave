@@ -23,6 +23,7 @@ import com.example.syncgamesave.model.TaskStatus;
 import com.example.syncgamesave.pokemon.PokemonLaunchActivity;
 import com.example.syncgamesave.sync.SyncController;
 import com.example.syncgamesave.ui.MappingEditorActivity;
+import com.example.syncgamesave.ui.MappingFilesActivity;
 import com.example.syncgamesave.ui.S3BrowserActivity;
 import com.example.syncgamesave.ui.S3ConfigActivity;
 import com.example.syncgamesave.ui.SettingsActivity;
@@ -157,6 +158,8 @@ public class MainActivity extends AppCompatActivity {
         LinearLayout edit = row(body);
         rowButton(edit, "编辑", () -> editMapping(mapping), enabled);
         rowButton(edit, "删除配置", () -> delete(mapping), enabled);
+        LinearLayout files = row(body);
+        rowButton(files, "查看文件列表", () -> showFiles(mapping), enabled);
         if (status != null && status.getResult() != null) {
             Ui.button(body, "查看同步明细", () -> details(status.getResult()));
             SyncResult result = status.getResult();
@@ -209,6 +212,12 @@ public class MainActivity extends AppCompatActivity {
         startActivity(new Intent(this, S3BrowserActivity.class));
     }
 
+    private void showFiles(PathMapping mapping) {
+        if (controller.isBusy()) { toast("请等待当前任务完成"); return; }
+        startActivity(new Intent(this, MappingFilesActivity.class)
+                .putExtra(MappingFilesActivity.MAPPING_ID, mapping.getId()));
+    }
+
     private void delete(PathMapping mapping) {
         new MaterialAlertDialogBuilder(this).setTitle("删除“" + mapping.getName() + "”？")
                 .setMessage("仅删除映射及本地同步记录，保留本地文件和云端对象。")
@@ -223,8 +232,11 @@ public class MainActivity extends AppCompatActivity {
     private void details(SyncResult result) {
         StringBuilder message = new StringBuilder(result.summary());
         if (result.getMessages().isEmpty()) message.append("\n没有异常或冲突。");
-        else for (String line : result.getMessages()) message.append("\n\n").append(line);
-        new MaterialAlertDialogBuilder(this).setTitle("同步明细（最多 100 条）").setMessage(message.toString())
+        else for (String line : result.getMessages()) message.append("\n").append(line);
+        if (result.getOmitted() > 0)
+            message.append("\n……明细过多，另有 ").append(result.getOmitted()).append(" 条未显示");
+        new MaterialAlertDialogBuilder(this).setTitle("同步明细（最多 " + SyncResult.MAX_MESSAGES + " 条）")
+                .setMessage(message.toString())
                 .setPositiveButton("关闭", null).show();
     }
 
